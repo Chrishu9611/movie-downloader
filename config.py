@@ -3,8 +3,9 @@ import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 DATA_DIR = os.path.join(BASE_DIR, "data")
+COVERS_DIR = os.path.join(BASE_DIR, "covers")
 
-for d in [DOWNLOADS_DIR, DATA_DIR]:
+for d in [DOWNLOADS_DIR, DATA_DIR, COVERS_DIR]:
     os.makedirs(d, exist_ok=True)
 
 # 爬取配置

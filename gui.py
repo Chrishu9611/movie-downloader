@@ -112,19 +112,23 @@ class MovieTooltip:
         # Position
         self._position(x, y)
 
-        # Async load cover
+        # Async load cover (prefer local path)
+        cover_path = movie.get("cover_path", "")
         cover_url = movie.get("cover_url", "")
-        if cover_url and HAS_PIL:
-            self._pending = cover_url
-            threading.Thread(target=self._load_image, args=(cover_url,), daemon=True).start()
+        target = cover_path if cover_path else cover_url
+        if target and HAS_PIL:
+            self._pending = target
+            threading.Thread(target=self._load_image, args=(target,), daemon=True).start()
 
-    def _load_image(self, url):
+    def _load_image(self, url_or_path):
         try:
-            # Reuse crawler session for image fetch
-            session = BaseCrawler("tmp", "").session
-            resp = session.get(url, timeout=15)
-            resp.raise_for_status()
-            img = Image.open(io.BytesIO(resp.content))
+            if os.path.exists(url_or_path):
+                img = Image.open(url_or_path)
+            else:
+                session = BaseCrawler("tmp", "").session
+                resp = session.get(url_or_path, timeout=(5, 8))
+                resp.raise_for_status()
+                img = Image.open(io.BytesIO(resp.content))
             # Resize to max 200px width
             w, h = img.size
             if w > 200:
@@ -175,8 +179,8 @@ class MovieDownloaderApp:
     def __init__(self, root):
         self.root = root
         self.root.title("电影自动下载器")
-        self.root.geometry("1280x800")
-        self.root.minsize(1000, 600)
+        self.root.geometry("1400x800")
+        self.root.minsize(1100, 600)
         self.root.configure(bg=BG_COLOR)
 
         self.dedup = Deduplicator()
@@ -187,6 +191,10 @@ class MovieDownloaderApp:
         self._hover_job = None
         self._last_hover_iid = None
         self._crawl_stop = False
+        self.new_movie_keys = set()
+        self._select_all_state = False
+        self.active_filters = {}
+        self._filter_popup = None
 
         self.icons = CheckboxIcons(self.root)
         self._create_ui()
@@ -216,7 +224,7 @@ class MovieDownloaderApp:
             ("Treeheading.cell", {"sticky": "nswe"}),
             ("Treeheading.border", {"sticky": "nswe", "children": [
                 ("Treeheading.padding", {"sticky": "nswe", "children": [
-                    ("Treeheading.image", {"side": "right", "sticky": ""}),
+                    ("Treeheading.image", {"sticky": ""}),
                     ("Treeheading.text", {"sticky": "we"})
                 ]})
             ]})
@@ -242,8 +250,23 @@ class MovieDownloaderApp:
                   relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                   font=("Microsoft YaHei", 10), **btn_pad).pack(side=tk.LEFT, padx=8)
 
+        tk.Button(toolbar, text="删除选中", command=self.on_delete_selected,
+                  bg=CARD_BG, fg=DANGER, activebackground=HOVER_BG, activeforeground=DANGER,
+                  relief="flat", bd=1, highlightthickness=0, cursor="hand2",
+                  font=("Microsoft YaHei", 10), highlightbackground=BORDER, **btn_pad).pack(side=tk.LEFT, padx=8)
+
         tk.Button(toolbar, text="导出Excel", command=self.on_export,
                   bg=CARD_BG, fg=PRIMARY, activebackground=HOVER_BG, activeforeground=PRIMARY,
+                  relief="flat", bd=1, highlightthickness=0, cursor="hand2",
+                  font=("Microsoft YaHei", 10), highlightbackground=BORDER, **btn_pad).pack(side=tk.LEFT, padx=8)
+
+        tk.Button(toolbar, text="清空筛选", command=self.reset_filters,
+                  bg=CARD_BG, fg=TEXT_SECONDARY, activebackground=HOVER_BG, activeforeground=TEXT,
+                  relief="flat", bd=1, highlightthickness=0, cursor="hand2",
+                  font=("Microsoft YaHei", 10), highlightbackground=BORDER, **btn_pad).pack(side=tk.LEFT, padx=8)
+
+        tk.Button(toolbar, text="重置数据", command=self.on_reset,
+                  bg=CARD_BG, fg=DANGER, activebackground=HOVER_BG, activeforeground=DANGER,
                   relief="flat", bd=1, highlightthickness=0, cursor="hand2",
                   font=("Microsoft YaHei", 10), highlightbackground=BORDER, **btn_pad).pack(side=tk.LEFT, padx=8)
 
@@ -266,75 +289,48 @@ class MovieDownloaderApp:
                                      font=("Microsoft YaHei", 10))
         self.status_label.pack(side=tk.RIGHT, padx=16)
 
-        # Filter bar
-        filter_bar = tk.Frame(self.root, bg=BG_COLOR)
-        filter_bar.pack(fill=tk.X, padx=16, pady=(8, 0))
+        # Main content area (left: table, right: detail panel)
+        paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, bg=BG_COLOR,
+                               sashrelief="flat", sashwidth=4)
+        paned.pack(fill=tk.BOTH, expand=True, padx=16, pady=16)
 
-        tk.Label(filter_bar, text="分类", bg=BG_COLOR, fg=TEXT_SECONDARY,
-                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT)
-        self.genre_var = tk.StringVar(value="全部")
-        self.genre_combo = ttk.Combobox(filter_bar, textvariable=self.genre_var,
-                                        values=["全部"], width=10, state="readonly",
-                                        font=("Microsoft YaHei", 10))
-        self.genre_combo.pack(side=tk.LEFT, padx=(4, 16))
-        self.genre_combo.bind("<<ComboboxSelected>>", lambda e: self.apply_filters())
+        # Left: Table card
+        left_frame = tk.Frame(paned, bg=CARD_BG)
+        paned.add(left_frame, minsize=600, stretch="always")
 
-        tk.Label(filter_bar, text="年份", bg=BG_COLOR, fg=TEXT_SECONDARY,
-                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT)
-        self.year_from_var = tk.StringVar()
-        self.year_from_var.trace_add("write", lambda *args: self.apply_filters())
-        tk.Entry(filter_bar, textvariable=self.year_from_var, width=6,
-                 relief="flat", bd=1, highlightthickness=1,
-                 highlightbackground=BORDER, bg=CARD_BG, fg=TEXT,
-                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT, padx=(4, 4))
-
-        tk.Label(filter_bar, text="-", bg=BG_COLOR, fg=TEXT_SECONDARY,
-                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT)
-
-        self.year_to_var = tk.StringVar()
-        self.year_to_var.trace_add("write", lambda *args: self.apply_filters())
-        tk.Entry(filter_bar, textvariable=self.year_to_var, width=6,
-                 relief="flat", bd=1, highlightthickness=1,
-                 highlightbackground=BORDER, bg=CARD_BG, fg=TEXT,
-                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT, padx=(4, 16))
-
-        tk.Button(filter_bar, text="重置筛选", command=self.reset_filters,
-                  bg=CARD_BG, fg=TEXT_SECONDARY, activebackground=HOVER_BG,
-                  activeforeground=TEXT, relief="flat", bd=1,
-                  highlightthickness=0, cursor="hand2",
-                  font=("Microsoft YaHei", 10),
-                  highlightbackground=BORDER, padx=8, pady=4).pack(side=tk.LEFT)
-
-        # Table card
-        table_card = tk.Frame(self.root, bg=CARD_BG, padx=1, pady=1)
-        table_card.pack(fill=tk.BOTH, expand=True, padx=16, pady=16)
-
-        # Treeview
         columns = ("name", "year", "genre", "size", "source", "link_type", "is_downloaded", "is_edited")
-        self.tree = ttk.Treeview(table_card, columns=columns, show="tree headings",
+        self.tree = ttk.Treeview(left_frame, columns=columns, show="tree headings",
                                  selectmode="browse")
-        self.tree.heading("#0", text="")
+        self.tree.heading("#0", text="", image=(self.icons.unchecked if self.icons.unchecked else ""),
+                          command=self.on_select_all)
         self.tree.column("#0", width=48, anchor="center", minwidth=48, stretch=False)
+        self.tree.tag_configure("new", foreground="#FF3B30")
 
-        self.tree.heading("name", text="电影名")
-        self.tree.column("name", width=200, anchor="w", stretch=False)
-        self.tree.heading("year", text="年份")
+        self._column_names = {
+            "name": "电影名", "year": "年份", "genre": "分类",
+            "size": "文件大小", "source": "来源", "link_type": "链接类型",
+            "is_downloaded": "已下载", "is_edited": "已剪辑"
+        }
+        for col in columns:
+            self.tree.heading(col, text=self._column_names[col],
+                              command=lambda c=col: self._open_column_filter(c))
+
+        self.tree.column("name", width=180, anchor="w", stretch=False)
         self.tree.column("year", width=50, anchor="center", stretch=False)
-        self.tree.heading("genre", text="分类")
-        self.tree.column("genre", width=70, anchor="center", stretch=False)
-        self.tree.heading("size", text="文件大小")
-        self.tree.column("size", width=80, anchor="center", stretch=False)
-        self.tree.heading("source", text="来源")
-        self.tree.column("source", width=70, anchor="center", stretch=False)
-        self.tree.heading("link_type", text="链接类型")
-        self.tree.column("link_type", width=90, anchor="center", stretch=False)
-        self.tree.heading("is_downloaded", text="已下载")
-        self.tree.column("is_downloaded", width=60, anchor="center", stretch=False)
-        self.tree.heading("is_edited", text="已剪辑")
-        self.tree.column("is_edited", width=60, anchor="center", stretch=False)
+        self.tree.column("genre", width=60, anchor="center", stretch=False)
+        self.tree.column("size", width=70, anchor="center", stretch=False)
+        self.tree.column("source", width=60, anchor="center", stretch=False)
+        self.tree.column("link_type", width=80, anchor="center", stretch=False)
+        self.tree.column("is_downloaded", width=55, anchor="center", stretch=False)
+        self.tree.column("is_edited", width=55, anchor="center", stretch=False)
 
-        # Scrollbar
-        vsb = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview)
+        # Checked count label at bottom of left panel
+        self.checked_label = tk.Label(left_frame, text="已勾选 0 部", bg=CARD_BG, fg=PRIMARY,
+                                      font=("Microsoft YaHei", 10, "bold"),
+                                      anchor=tk.W, padx=8)
+        self.checked_label.pack(side=tk.BOTTOM, fill=tk.X, padx=8, pady=(0, 8))
+
+        vsb = ttk.Scrollbar(left_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
@@ -344,6 +340,13 @@ class MovieDownloaderApp:
         self.tree.bind("<Motion>", self.on_tree_hover)
         self.tree.bind("<Leave>", self.on_tree_leave)
         self.tree.bind("<Double-1>", self.on_tree_double_click)
+        self.tree.bind("<<TreeviewSelect>>", self.on_tree_select)
+
+        # Right: Detail panel
+        right_frame = tk.Frame(paned, bg=CARD_BG, width=360)
+        paned.add(right_frame, minsize=300, stretch="never")
+
+        self._build_detail_panel(right_frame)
 
         # Bottom status
         self.bottom_status = tk.Label(self.root, text="共 0 部电影 | 已勾选 0 部",
@@ -351,10 +354,177 @@ class MovieDownloaderApp:
                                       font=("Microsoft YaHei", 10), anchor=tk.W, padx=16, pady=8)
         self.bottom_status.pack(side=tk.BOTTOM, fill=tk.X)
 
+    def _build_detail_panel(self, parent):
+        # Top half: cover (left) + meta info (right)
+        top_frame = tk.Frame(parent, bg=CARD_BG)
+        top_frame.pack(fill=tk.BOTH, expand=False, padx=8, pady=(16, 8))
+
+        # Left: Cover image
+        cover_frame = tk.Frame(top_frame, bg=CARD_BG)
+        cover_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.detail_cover = tk.Label(cover_frame, bg=CARD_BG, text="请选择电影",
+                                     fg=TEXT_SECONDARY, font=("Microsoft YaHei", 10))
+        self.detail_cover.pack(expand=True)
+
+        # Right: Meta info
+        meta_frame = tk.Frame(top_frame, bg=CARD_BG)
+        meta_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(16, 0))
+
+        self.detail_title = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT,
+                                     font=("Microsoft YaHei", 13, "bold"),
+                                     wraplength=160, justify="left", anchor="nw")
+        self.detail_title.pack(fill=tk.X, pady=(0, 12))
+
+        self.detail_year = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT_SECONDARY,
+                                    font=("Microsoft YaHei", 10), anchor="w")
+        self.detail_year.pack(fill=tk.X, pady=(0, 4))
+
+        self.detail_genre = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT_SECONDARY,
+                                     font=("Microsoft YaHei", 10), anchor="w")
+        self.detail_genre.pack(fill=tk.X, pady=(0, 4))
+
+        self.detail_source = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT_SECONDARY,
+                                      font=("Microsoft YaHei", 10), anchor="w")
+        self.detail_source.pack(fill=tk.X, pady=(0, 4))
+
+        self.detail_size = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT_SECONDARY,
+                                    font=("Microsoft YaHei", 10), anchor="w")
+        self.detail_size.pack(fill=tk.X, pady=(0, 4))
+
+        self.detail_link_type = tk.Label(meta_frame, bg=CARD_BG, fg=TEXT_SECONDARY,
+                                         font=("Microsoft YaHei", 10), anchor="w")
+        self.detail_link_type.pack(fill=tk.X, pady=(0, 8))
+
+        self.detail_link = tk.Label(meta_frame, bg=CARD_BG, fg=PRIMARY,
+                                    font=("Microsoft YaHei", 10, "underline"),
+                                    cursor="hand2", wraplength=160, justify="left",
+                                    anchor="w")
+        self.detail_link.pack(fill=tk.X)
+        self.detail_link.bind("<Button-1>", self._on_detail_link_click)
+
+        # Bottom half: Description
+        bottom_frame = tk.Frame(parent, bg=CARD_BG)
+        bottom_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 16))
+
+        tk.Label(bottom_frame, text="简介", bg=CARD_BG, fg=TEXT_SECONDARY,
+                 font=("Microsoft YaHei", 10, "bold")).pack(anchor="w")
+
+        desc_frame = tk.Frame(bottom_frame, bg=CARD_BG)
+        desc_frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+        self.detail_desc = tk.Text(desc_frame, bg=CARD_BG, fg=TEXT,
+                                   font=("Microsoft YaHei", 10),
+                                   wrap="word", relief="flat", highlightthickness=0,
+                                   padx=8, pady=4)
+        self.detail_desc.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.detail_desc.config(state="disabled")
+
+        desc_scroll = ttk.Scrollbar(desc_frame, orient="vertical", command=self.detail_desc.yview)
+        desc_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.detail_desc.configure(yscrollcommand=desc_scroll.set)
+
+        self._detail_photo = None
+        self._detail_pending = None
+        self._detail_link_url = ""
+
+    def _show_detail(self, movie):
+        self._detail_pending = None
+        self.detail_title.config(text=movie.get("name", ""))
+        self.detail_year.config(text=f"年份：{movie.get('year', '-')}")
+        self.detail_genre.config(text=f"分类：{movie.get('genre', '-')}")
+        self.detail_source.config(text=f"来源：{movie.get('source', '-')}")
+        self.detail_size.config(text=f"大小：{movie.get('size', '-')}")
+        self.detail_link_type.config(text=f"类型：{movie.get('link_type', '-')}")
+
+        link = movie.get("link", "")
+        self._detail_link_url = link
+        self.detail_link.config(text=link if link else "无下载链接")
+
+        desc = movie.get("description", "") or "暂无简介"
+        self.detail_desc.config(state="normal")
+        self.detail_desc.delete("1.0", tk.END)
+        self.detail_desc.insert("1.0", desc)
+        self.detail_desc.config(state="disabled")
+
+        # Async load cover (prefer local path)
+        cover_path = movie.get("cover_path", "")
+        cover_url = movie.get("cover_url", "")
+        target = cover_path if cover_path else cover_url
+        if target and HAS_PIL:
+            self.detail_cover.config(text="加载中...", image="")
+            self._detail_pending = target
+            name = movie.get("name", "")
+            year = movie.get("year", "")
+            threading.Thread(target=self._load_detail_image, args=(target, cover_url, name, year), daemon=True).start()
+        else:
+            self._detail_photo = None
+            self.detail_cover.config(text="暂无封面", image="")
+
+    def _load_detail_image(self, url_or_path, cover_url, name, year):
+        try:
+            if os.path.exists(url_or_path):
+                img = Image.open(url_or_path)
+            else:
+                session = BaseCrawler("tmp", "").session
+                resp = session.get(url_or_path, timeout=(5, 8))
+                resp.raise_for_status()
+                img = Image.open(io.BytesIO(resp.content))
+                # Save to local cache if loaded from network and we have movie info
+                if cover_url and name:
+                    try:
+                        import hashlib
+                        ext = cover_url.split("?")[0].split(".")[-1]
+                        if ext not in ("jpg", "jpeg", "png", "webp", "gif"):
+                            ext = "jpg"
+                        filename = hashlib.md5(cover_url.encode()).hexdigest() + "." + ext
+                        filepath = os.path.join(config.COVERS_DIR, filename)
+                        if not os.path.exists(filepath):
+                            with open(filepath, "wb") as f:
+                                f.write(resp.content)
+                            # Update DB
+                            self.dedup._update_cover_path(name, year, filepath)
+                            # Update in-memory movie
+                            for m in self.movies:
+                                if m.get("name") == name and m.get("year", "") == year:
+                                    m["cover_path"] = filepath
+                                    break
+                    except Exception:
+                        pass
+            w, h = img.size
+            max_w = 300
+            if w > max_w:
+                ratio = max_w / w
+                w, h = max_w, int(h * ratio)
+                img = img.resize((w, h), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(img, master=self.root)
+            self.root.after(0, lambda: self._set_detail_image(photo))
+        except Exception:
+            self.root.after(0, lambda: self._set_detail_image(None))
+
+    def _set_detail_image(self, photo):
+        if self._detail_pending is None:
+            return
+        self._detail_photo = photo
+        if photo:
+            self.detail_cover.config(image=photo, text="")
+        else:
+            self.detail_cover.config(text="无法加载封面", image="")
+
+    def _on_detail_link_click(self, event):
+        if self._detail_link_url:
+            webbrowser.open(self._detail_link_url)
+
+    def on_tree_select(self, event):
+        iid = self.tree.focus()
+        if not iid:
+            return
+        idx = int(iid)
+        if 0 <= idx < len(self.filtered_movies):
+            movie = self.filtered_movies[idx]
+            self._show_detail(movie)
+
     def load_data(self):
         self.movies = self.dedup.get_all()
-        genres = sorted({m.get("genre", "") for m in self.movies if m.get("genre")})
-        self.genre_combo.config(values=["全部"] + genres)
         self.apply_filters()
 
     def refresh_table(self, movies):
@@ -362,10 +532,15 @@ class MovieDownloaderApp:
             self.tree.delete(item)
         self.filtered_movies = movies
         self.checked_ids.clear()
+        self._select_all_state = False
+        self.tree.heading("#0", text="", image=(self.icons.unchecked if self.icons.unchecked else ""))
 
         img = self.icons.unchecked if self.icons.unchecked else ""
         for i, movie in enumerate(movies):
             iid = str(i)
+            tags = ()
+            if (movie.get("name"), movie.get("year", "")) in self.new_movie_keys:
+                tags = ("new",)
             self.tree.insert("", tk.END, iid=iid, image=img, values=(
                 movie.get("name", ""),
                 movie.get("year", ""),
@@ -375,32 +550,307 @@ class MovieDownloaderApp:
                 movie.get("link_type", ""),
                 "☑" if movie.get("is_downloaded") else "☐",
                 "☑" if movie.get("is_edited") else "☐",
-            ))
+            ), tags=tags)
         self.update_status()
+
+    def on_select_all(self):
+        all_iids = self.tree.get_children()
+        if not all_iids:
+            return
+        if self._select_all_state:
+            self.checked_ids.clear()
+            img = self.icons.unchecked if self.icons.unchecked else ""
+            for iid in all_iids:
+                self.tree.item(iid, image=img)
+            self.tree.heading("#0", text="", image=img)
+            self._select_all_state = False
+        else:
+            self.checked_ids = set(all_iids)
+            img = self.icons.checked if self.icons.checked else ""
+            for iid in all_iids:
+                self.tree.item(iid, image=img)
+            self.tree.heading("#0", text="", image=img)
+            self._select_all_state = True
+        self.update_status()
+
+    def _update_heading_text(self, column):
+        base = self._column_names.get(column, column)
+        if column in self.active_filters:
+            if column == "year":
+                yf, yt = self.active_filters[column]
+                parts = []
+                if yf is not None:
+                    parts.append(f"≥{yf}")
+                if yt is not None:
+                    parts.append(f"≤{yt}")
+                label = " ".join(parts) if parts else ""
+                self.tree.heading(column, text=f"{base} ▼ {label}")
+            else:
+                self.tree.heading(column, text=f"{base} ▼")
+        else:
+            self.tree.heading(column, text=base)
+
+    def _open_column_filter(self, column):
+        if self._filter_popup and self._filter_popup.winfo_exists():
+            self._filter_popup.destroy()
+
+        if column == "year":
+            self._open_year_filter()
+            return
+
+        field = column
+        is_bool = field in ("is_downloaded", "is_edited")
+
+        # Extract unique values from all movies
+        values = []
+        seen = set()
+        for m in self.movies:
+            raw = m.get(field, "")
+            if is_bool:
+                disp = "已下载" if raw else "未下载"
+            else:
+                disp = raw if raw else "（空白）"
+            key = (raw, disp)
+            if key not in seen:
+                seen.add(key)
+                values.append(key)
+        values.sort(key=lambda x: x[1])
+
+        if not values:
+            return
+
+        active_set = self.active_filters.get(column, set())
+        if not active_set:
+            active_set = {v[0] for v in values}
+
+        popup = tk.Toplevel(self.root)
+        popup.title(f"筛选 - {self._column_names.get(column, column)}")
+        popup.geometry("260x480")
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.configure(bg=CARD_BG)
+        popup.resizable(False, False)
+
+        # Search
+        tk.Label(popup, text="搜索", bg=CARD_BG, fg=TEXT_SECONDARY,
+                 font=("Microsoft YaHei", 9)).pack(anchor="w", padx=12, pady=(12, 4))
+        search_var = tk.StringVar()
+        search_entry = tk.Entry(popup, textvariable=search_var, relief="flat", bd=1,
+                                highlightthickness=1, highlightbackground=BORDER,
+                                bg=CARD_BG, fg=TEXT, font=("Microsoft YaHei", 10))
+        search_entry.pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        # Options frame with scrollbar
+        outer = tk.Frame(popup, bg=CARD_BG)
+        outer.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+
+        vsb = ttk.Scrollbar(outer, orient="vertical")
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        canvas = tk.Canvas(outer, bg=CARD_BG, highlightthickness=0,
+                           yscrollcommand=vsb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.config(command=canvas.yview)
+
+        inner = tk.Frame(canvas, bg=CARD_BG, width=210)
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def on_inner_configure(event=None):
+            inner.update_idletasks()
+            h = inner.winfo_height()
+            canvas.config(scrollregion=(0, 0, 210, h))
+
+        inner.bind("<Configure>", on_inner_configure)
+
+        check_vars = {}
+        cb_widgets = {}
+
+        def rebuild_options(term=""):
+            for w in inner.winfo_children():
+                w.destroy()
+            term = term.lower()
+            for raw, disp in values:
+                if term and term not in disp.lower():
+                    continue
+                var = check_vars.get(raw)
+                if var is None:
+                    var = tk.BooleanVar(value=raw in active_set)
+                    check_vars[raw] = var
+                cb = tk.Checkbutton(inner, text=disp, variable=var, bg=CARD_BG, fg=TEXT,
+                                    font=("Microsoft YaHei", 10), anchor="w",
+                                    selectcolor=CARD_BG)
+                cb.pack(fill=tk.X, pady=1)
+                cb_widgets[raw] = cb
+            inner.after(10, on_inner_configure)
+            canvas.yview_moveto(0)
+
+        rebuild_options()
+
+        def on_search(*args):
+            rebuild_options(search_var.get())
+
+        search_var.trace_add("write", on_search)
+
+        # Buttons
+        btn_frame = tk.Frame(popup, bg=CARD_BG)
+        btn_frame.pack(fill=tk.X, padx=12, pady=(0, 12))
+
+        def select_all():
+            for var in check_vars.values():
+                var.set(True)
+
+        def clear_all():
+            for var in check_vars.values():
+                var.set(False)
+
+        def confirm():
+            selected = {raw for raw, var in check_vars.items() if var.get()}
+            all_raws = {v[0] for v in values}
+            if selected == all_raws or not selected:
+                self.active_filters.pop(column, None)
+            else:
+                self.active_filters[column] = selected
+            self._update_heading_text(column)
+            self.apply_filters()
+            popup.destroy()
+            self._filter_popup = None
+
+        def cancel():
+            popup.destroy()
+            self._filter_popup = None
+
+        tk.Button(btn_frame, text="全选", command=select_all, bg=CARD_BG, fg=TEXT,
+                  relief="flat", bd=1, highlightbackground=BORDER,
+                  font=("Microsoft YaHei", 9), padx=6).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Button(btn_frame, text="清空", command=clear_all, bg=CARD_BG, fg=TEXT,
+                  relief="flat", bd=1, highlightbackground=BORDER,
+                  font=("Microsoft YaHei", 9), padx=6).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="确定", command=confirm, bg=PRIMARY, fg="white",
+                  relief="flat", bd=0, font=("Microsoft YaHei", 9), padx=10).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_frame, text="取消", command=cancel, bg=CARD_BG, fg=TEXT,
+                  relief="flat", bd=1, highlightbackground=BORDER,
+                  font=("Microsoft YaHei", 9), padx=6).pack(side=tk.LEFT, padx=4)
+
+        self._filter_popup = popup
+
+    def _open_year_filter(self):
+        popup = tk.Toplevel(self.root)
+        popup.title("筛选 - 年份")
+        popup.geometry("240x180")
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.configure(bg=CARD_BG)
+        popup.resizable(False, False)
+
+        tk.Label(popup, text="年份范围", bg=CARD_BG, fg=TEXT_SECONDARY,
+                 font=("Microsoft YaHei", 10)).pack(anchor="w", padx=16, pady=(20, 12))
+
+        frame = tk.Frame(popup, bg=CARD_BG)
+        frame.pack(fill=tk.X, padx=16)
+
+        tk.Label(frame, text="从", bg=CARD_BG, fg=TEXT,
+                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT)
+        from_var = tk.StringVar()
+        tk.Entry(frame, textvariable=from_var, width=8, relief="flat", bd=1,
+                 highlightthickness=1, highlightbackground=BORDER,
+                 bg=CARD_BG, fg=TEXT, font=("Microsoft YaHei", 10)).pack(side=tk.LEFT, padx=4)
+
+        tk.Label(frame, text="到", bg=CARD_BG, fg=TEXT,
+                 font=("Microsoft YaHei", 10)).pack(side=tk.LEFT, padx=(12, 0))
+        to_var = tk.StringVar()
+        tk.Entry(frame, textvariable=to_var, width=8, relief="flat", bd=1,
+                 highlightthickness=1, highlightbackground=BORDER,
+                 bg=CARD_BG, fg=TEXT, font=("Microsoft YaHei", 10)).pack(side=tk.LEFT, padx=4)
+
+        if "year" in self.active_filters:
+            yf, yt = self.active_filters["year"]
+            if yf is not None:
+                from_var.set(str(yf))
+            if yt is not None:
+                to_var.set(str(yt))
+
+        def confirm():
+            yf = None
+            yt = None
+            try:
+                if from_var.get().strip():
+                    yf = int(from_var.get().strip())
+            except ValueError:
+                pass
+            try:
+                if to_var.get().strip():
+                    yt = int(to_var.get().strip())
+            except ValueError:
+                pass
+
+            if yf is None and yt is None:
+                self.active_filters.pop("year", None)
+            else:
+                self.active_filters["year"] = (yf, yt)
+
+            self._update_heading_text("year")
+            self.apply_filters()
+            popup.destroy()
+            self._filter_popup = None
+
+        def cancel():
+            popup.destroy()
+            self._filter_popup = None
+
+        def clear():
+            from_var.set("")
+            to_var.set("")
+            self.active_filters.pop("year", None)
+            self._update_heading_text("year")
+            self.apply_filters()
+            popup.destroy()
+            self._filter_popup = None
+
+        btn_frame = tk.Frame(popup, bg=CARD_BG)
+        btn_frame.pack(fill=tk.X, padx=16, pady=(20, 16))
+        tk.Button(btn_frame, text="清空", command=clear, bg=CARD_BG, fg=TEXT,
+                  relief="flat", bd=1, highlightbackground=BORDER,
+                  font=("Microsoft YaHei", 10), padx=10).pack(side=tk.LEFT)
+        tk.Button(btn_frame, text="确定", command=confirm, bg=PRIMARY, fg="white",
+                  relief="flat", bd=0, font=("Microsoft YaHei", 10), padx=16).pack(side=tk.LEFT, padx=8)
+        tk.Button(btn_frame, text="取消", command=cancel, bg=CARD_BG, fg=TEXT,
+                  relief="flat", bd=1, highlightbackground=BORDER,
+                  font=("Microsoft YaHei", 10), padx=10).pack(side=tk.LEFT, padx=8)
+
+        self._filter_popup = popup
 
     def apply_filters(self):
         keyword = self.search_var.get().strip().lower()
-        genre = self.genre_var.get()
-        year_from = self.year_from_var.get().strip()
-        year_to = self.year_to_var.get().strip()
-
         filtered = self.movies
 
-        if genre and genre != "全部":
-            filtered = [m for m in filtered if m.get("genre", "") == genre]
-
-        if year_from:
-            try:
-                yf = int(year_from)
-                filtered = [m for m in filtered if m.get("year", "") and int(m.get("year", 0)) >= yf]
-            except ValueError:
-                pass
-        if year_to:
-            try:
-                yt = int(year_to)
-                filtered = [m for m in filtered if m.get("year", "") and int(m.get("year", 0)) <= yt]
-            except ValueError:
-                pass
+        # Column filters
+        for col, allowed in self.active_filters.items():
+            if col == "year":
+                yf, yt = allowed
+                def year_match(m, f=yf, t=yt):
+                    y = m.get("year", "")
+                    if not y:
+                        return False
+                    try:
+                        yi = int(y)
+                        if f is not None and yi < f:
+                            return False
+                        if t is not None and yi > t:
+                            return False
+                        return True
+                    except ValueError:
+                        return False
+                filtered = [m for m in filtered if year_match(m)]
+            else:
+                is_bool = col in ("is_downloaded", "is_edited")
+                def make_match(m, f=col, a=allowed, b=is_bool):
+                    raw = m.get(f, "")
+                    if b:
+                        disp = "已下载" if raw else "未下载"
+                    else:
+                        disp = raw if raw else "（空白）"
+                    return disp in a
+                filtered = [m for m in filtered if make_match(m)]
 
         if keyword:
             filtered = [m for m in filtered if keyword in m.get("name", "").lower()
@@ -411,9 +861,9 @@ class MovieDownloaderApp:
 
     def reset_filters(self):
         self.search_var.set("")
-        self.genre_var.set("全部")
-        self.year_from_var.set("")
-        self.year_to_var.set("")
+        self.active_filters.clear()
+        for col in self._column_names:
+            self._update_heading_text(col)
         self.apply_filters()
 
     def on_search(self):
@@ -431,6 +881,9 @@ class MovieDownloaderApp:
                 self.checked_ids.discard(iid)
                 if self.icons.unchecked:
                     self.tree.item(iid, image=self.icons.unchecked)
+                if self._select_all_state:
+                    self._select_all_state = False
+                    self.tree.heading("#0", text="", image=(self.icons.unchecked if self.icons.unchecked else ""))
             else:
                 self.checked_ids.add(iid)
                 if self.icons.checked:
@@ -440,6 +893,10 @@ class MovieDownloaderApp:
             self._toggle_status(iid, "is_downloaded")
         elif col == "#8":  # is_edited
             self._toggle_status(iid, "is_edited")
+        else:
+            idx = int(iid)
+            if 0 <= idx < len(self.filtered_movies):
+                self._show_detail(self.filtered_movies[idx])
 
     def _toggle_status(self, iid, field):
         idx = int(iid)
@@ -469,12 +926,10 @@ class MovieDownloaderApp:
             return
         self._last_hover_iid = iid
 
-        # Cancel pending tooltip
         if self._hover_job:
             self.root.after_cancel(self._hover_job)
             self._hover_job = None
 
-        # Hide existing tooltip
         self.tooltip.hide()
 
         if not iid:
@@ -503,36 +958,53 @@ class MovieDownloaderApp:
 
     def on_crawl(self):
         self._crawl_stop = False
+        self.new_movie_keys.clear()
         before_count = len(self.dedup.get_all())
 
         def on_page(source, category, page, page_movies):
             if not page_movies:
                 return
             new_movies = self.dedup.deduplicate(page_movies)
+            for m in new_movies:
+                self.new_movie_keys.add((m.get("name"), m.get("year", "")))
             msg = f"[{source}] {category} 第{page}页 | 本页新增 {len(new_movies)} 部"
             self.root.after(0, lambda m=msg: self.set_status(m, PRIMARY))
             self.root.after(0, self.load_data)
 
         def crawl_task():
-            self.set_status("正在初始化爬取...", PRIMARY)
+            self.root.after(0, lambda: self.set_status("正在初始化爬取...", PRIMARY))
             try:
+                # Check cnmkv availability first
                 cnmkv = CNmkvCrawler()
-                for cat_key in config.SITES["cnmkv"]["categories"]:
-                    if self._crawl_stop:
-                        break
-                    cat_name = config.SITES["cnmkv"]["categories"][cat_key]["name"]
-                    cnmkv.crawl_category(
-                        cat_key, limit=None, dedup=self.dedup,
-                        on_page=lambda p, m, c=cat_name: on_page("cnmkv", c, p, m)
-                    )
-                    time.sleep(2)
+                self.root.after(0, lambda: self.set_status("检测 [cnmkv] 站点可用性...", PRIMARY))
+                if not cnmkv.is_alive():
+                    print("[crawl] cnmkv site unreachable, skipping")
+                    self.root.after(0, lambda: self.set_status("[cnmkv] 站点无法访问，已跳过", DANGER))
+                else:
+                    for cat_key in config.SITES["cnmkv"]["categories"]:
+                        if self._crawl_stop:
+                            break
+                        cat_name = config.SITES["cnmkv"]["categories"][cat_key]["name"]
+                        self.root.after(0, lambda c=cat_name: self.set_status(f"正在爬取 [cnmkv] {c}...", PRIMARY))
+                        cnmkv.crawl_category(
+                            cat_key, limit=None, dedup=self.dedup,
+                            on_page=lambda p, m, c=cat_name: on_page("cnmkv", c, p, m)
+                        )
+                        time.sleep(1)
 
                 if not self._crawl_stop:
+                    # Check hdzu availability
                     hdzu = HdzuCrawler()
-                    hdzu.crawl(
-                        limit=None, dedup=self.dedup,
-                        on_page=lambda p, m: on_page("hdzu", "全部", p, m)
-                    )
+                    self.root.after(0, lambda: self.set_status("检测 [hdzu] 站点可用性...", PRIMARY))
+                    if not hdzu.is_alive():
+                        print("[crawl] hdzu site unreachable, skipping")
+                        self.root.after(0, lambda: self.set_status("[hdzu] 站点无法访问，已跳过", DANGER))
+                    else:
+                        self.root.after(0, lambda: self.set_status("正在爬取 [hdzu] 全部...", PRIMARY))
+                        hdzu.crawl(
+                            limit=None, dedup=self.dedup,
+                            on_page=lambda p, m: on_page("hdzu", "全部", p, m)
+                        )
 
                 self.root.after(0, lambda bc=before_count: self._crawl_done(bc))
             except Exception as e:
@@ -583,6 +1055,61 @@ class MovieDownloaderApp:
         except Exception as e:
             print(f"[Download] Failed to open {link}: {e}")
 
+    def on_delete_selected(self):
+        if not self.checked_ids:
+            messagebox.showwarning("提示", "请先勾选要删除的电影")
+            return
+
+        names = []
+        for iid in self.checked_ids:
+            idx = int(iid)
+            if 0 <= idx < len(self.filtered_movies):
+                names.append(self.filtered_movies[idx].get("name", ""))
+
+        preview = "\n".join(names[:5])
+        if len(names) > 5:
+            preview += f"\n... 等共 {len(names)} 部"
+
+        if not messagebox.askyesno("确认删除", f"确定要删除以下电影吗？\n\n{preview}\n\n此操作不可恢复。"):
+            return
+
+        deleted = 0
+        failed = 0
+        for iid in list(self.checked_ids):
+            idx = int(iid)
+            if 0 <= idx < len(self.filtered_movies):
+                movie = self.filtered_movies[idx]
+                name = movie.get("name", "")
+                year = movie.get("year", "")
+                if self.dedup.delete(name, year):
+                    deleted += 1
+                else:
+                    failed += 1
+
+        self.checked_ids.clear()
+        self.load_data()
+        self.set_status(f"已删除 {deleted} 部电影", DANGER)
+        messagebox.showinfo("完成", f"删除完成！\n成功 {deleted} 部" + (f"，失败 {failed} 部" if failed else ""))
+
+    def on_reset(self):
+        if not messagebox.askyesno("确认", "确定要清空所有电影数据吗？\n这将删除数据库和已下载的封面缓存，不可恢复。"):
+            return
+        try:
+            self.dedup.clear_all()
+            self.new_movie_keys.clear()
+            self.active_filters.clear()
+            for col in self._column_names:
+                self._update_heading_text(col)
+            import shutil
+            if os.path.exists(config.COVERS_DIR):
+                shutil.rmtree(config.COVERS_DIR)
+                os.makedirs(config.COVERS_DIR, exist_ok=True)
+            self.load_data()
+            self.set_status("数据已重置，请重新爬取", DANGER)
+            messagebox.showinfo("完成", "数据库和封面缓存已清空，请点击【立即爬取】重新获取数据。")
+        except Exception as e:
+            messagebox.showerror("错误", f"重置失败: {e}")
+
     def on_export(self):
         try:
             export_to_excel(self.movies)
@@ -599,6 +1126,7 @@ class MovieDownloaderApp:
         total = len(self.filtered_movies)
         checked = len(self.checked_ids)
         self.bottom_status.config(text=f"共 {total} 部电影 | 已勾选 {checked} 部")
+        self.checked_label.config(text=f"已勾选 {checked} 部")
 
 
 def main():

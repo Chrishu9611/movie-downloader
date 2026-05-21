@@ -1,6 +1,7 @@
 import re
 from typing import List, Dict, Optional
 from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
 from src.crawler import BaseCrawler
 import config
@@ -17,9 +18,15 @@ class CNmkvCrawler(BaseCrawler):
 
         movies = []
         page = 1
-        stop = False
+        max_pages = 5
 
-        while not stop:
+        while True:
+            if limit and len(movies) >= limit:
+                break
+            if page > max_pages:
+                print(f"[{self.name}] Reached max pages ({max_pages}), stopping.")
+                break
+
             if page == 1:
                 url = urljoin(self.base_url + "/", base_path.lstrip("/"))
             else:
@@ -36,25 +43,26 @@ class CNmkvCrawler(BaseCrawler):
             if not entries:
                 break
 
+            remaining = limit - len(movies) if limit else len(entries)
+            target_entries = entries[:remaining]
+
             page_movies = []
-            for entry in entries:
-                if limit and len(movies) >= limit:
-                    stop = True
-                    break
+            stream_buffer = []
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                future_map = {executor.submit(self._parse_entry, entry, dedup): entry for entry in target_entries}
+                for future in as_completed(future_map):
+                    movie = future.result()
+                    if movie:
+                        movies.append(movie)
+                        page_movies.append(movie)
+                        # Stream in small batches so GUI updates quickly without flickering
+                        stream_buffer.append(movie)
+                        if len(stream_buffer) >= 3 and on_page:
+                            on_page(page, stream_buffer.copy())
+                            stream_buffer.clear()
+                if stream_buffer and on_page:
+                    on_page(page, stream_buffer)
 
-                movie = self._parse_entry(entry, dedup)
-                if movie:
-                    movies.append(movie)
-                    page_movies.append(movie)
-                elif dedup:
-                    # If movie skipped due to dedup, continue; if page empty of new, stop
-                    pass
-
-            if on_page and page_movies:
-                on_page(page, page_movies)
-
-            # If we got fewer entries than expected or page has no new movies, break
-            # WordPress pages usually have consistent count; if less, might be last page
             if len(entries) < 5:
                 break
 
@@ -99,6 +107,8 @@ class CNmkvCrawler(BaseCrawler):
 
         best_link = self._select_best_link(links)
 
+        cover_path = self.download_cover(cover_url) if cover_url else ""
+
         return {
             "name": name,
             "year": year,
@@ -110,6 +120,7 @@ class CNmkvCrawler(BaseCrawler):
             "link_type": best_link.get("type", "未知"),
             "description": description,
             "cover_url": cover_url,
+            "cover_path": cover_path,
         }
 
     def _parse_title(self, title: str):
@@ -171,20 +182,61 @@ class CNmkvCrawler(BaseCrawler):
             elif "pan.xunlei.com" in href:
                 links.append({"url": href, "type": "迅雷网盘", "size": "", "size_bytes": 0})
 
-        # Extract description from entry-content div text
-        first_div = content.find("div")
-        if first_div:
-            div_text = first_div.get_text(strip=True)
-            for marker in ["剧情简介：", "剧情简介", "简介："]:
-                idx = div_text.find(marker)
-                if idx != -1:
-                    desc = div_text[idx + len(marker):].strip()
-                    for dl_marker in ["https://pan.", "更新", "下载"]:
+        # Extract description - try multiple strategies
+        # Strategy 1: look for explicit markers in paragraphs
+        for p in content.find_all("p"):
+            p_text = p.get_text(strip=True)
+            for marker in ["剧情简介：", "剧情简介", "简介：", "影片简介：", "故事简介："]:
+                if marker in p_text:
+                    desc = p_text.split(marker, 1)[-1].strip()
+                    for dl_marker in ["https://pan.", "更新", "下载", "复制链接", "迅雷"]:
                         dl_idx = desc.find(dl_marker)
                         if dl_idx != -1:
                             desc = desc[:dl_idx].strip()
                     description = desc[:500]
                     break
+            if description:
+                break
+
+        # Strategy 2: find the longest paragraph without download links and not too short
+        if not description:
+            longest = ""
+            for p in content.find_all("p"):
+                p_text = p.get_text(strip=True)
+                if len(p_text) < 40:
+                    continue
+                # Skip paragraphs whose <a> tags point to pan/download links
+                # (some pages wrap images in <a>, which is fine)
+                has_download_link = False
+                for a in p.find_all("a", href=True):
+                    href = a.get("href", "")
+                    if any(k in href for k in ["pan.", "quark", "baidu", "xunlei", "magnet", "go.php"]):
+                        has_download_link = True
+                        break
+                if has_download_link:
+                    continue
+                if any(k in p_text for k in ["下载", "网盘", "迅雷", "磁力", "https://pan"]):
+                    continue
+                if len(p_text) > len(longest):
+                    longest = p_text
+            if longest:
+                description = longest[:500]
+
+        # Strategy 3: look in the first div text for markers
+        if not description:
+            first_div = content.find("div")
+            if first_div:
+                div_text = first_div.get_text(strip=True)
+                for marker in ["剧情简介：", "剧情简介", "简介："]:
+                    idx = div_text.find(marker)
+                    if idx != -1:
+                        desc = div_text[idx + len(marker):].strip()
+                        for dl_marker in ["https://pan.", "更新", "下载"]:
+                            dl_idx = desc.find(dl_marker)
+                            if dl_idx != -1:
+                                desc = desc[:dl_idx].strip()
+                        description = desc[:500]
+                        break
 
         return links, description, cover_url
 

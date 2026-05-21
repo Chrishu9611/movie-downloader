@@ -1,6 +1,7 @@
 import re
 from typing import List, Dict, Optional
 from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 from src.crawler import BaseCrawler
@@ -16,9 +17,15 @@ class HdzuCrawler(BaseCrawler):
 
         movies = []
         page = 1
-        stop = False
+        max_pages = 5
 
-        while not stop:
+        while True:
+            if limit and len(movies) >= limit:
+                break
+            if page > max_pages:
+                print(f"[{self.name}] Reached max pages ({max_pages}), stopping.")
+                break
+
             url = self.base_url + "/"
             if page > 1:
                 url = f"{self.base_url}/?page={page}"
@@ -34,19 +41,25 @@ class HdzuCrawler(BaseCrawler):
             if not entries:
                 break
 
+            remaining = limit - len(movies) if limit else len(entries)
+            target_entries = entries[:remaining]
+
             page_movies = []
-            for entry in entries:
-                if limit and len(movies) >= limit:
-                    stop = True
-                    break
-
-                movie = self._parse_entry(entry, dedup)
-                if movie:
-                    movies.append(movie)
-                    page_movies.append(movie)
-
-            if on_page and page_movies:
-                on_page(page, page_movies)
+            stream_buffer = []
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                future_map = {executor.submit(self._parse_entry, entry, dedup): entry for entry in target_entries}
+                for future in as_completed(future_map):
+                    movie = future.result()
+                    if movie:
+                        movies.append(movie)
+                        page_movies.append(movie)
+                        # Stream in small batches so GUI updates quickly without flickering
+                        stream_buffer.append(movie)
+                        if len(stream_buffer) >= 3 and on_page:
+                            on_page(page, stream_buffer.copy())
+                            stream_buffer.clear()
+                if stream_buffer and on_page:
+                    on_page(page, stream_buffer)
 
             if len(entries) < 10:
                 break
@@ -86,6 +99,8 @@ class HdzuCrawler(BaseCrawler):
 
         best_link = self._select_best_link(info["links"])
 
+        cover_path = self.download_cover(cover_url) if cover_url else ""
+
         return {
             "name": name,
             "year": info.get("year", ""),
@@ -97,6 +112,7 @@ class HdzuCrawler(BaseCrawler):
             "link_type": best_link.get("type", "未知"),
             "description": info.get("description", ""),
             "cover_url": cover_url,
+            "cover_path": cover_path,
         }
 
     def _crawl_detail(self, url: str) -> Dict:
@@ -120,9 +136,21 @@ class HdzuCrawler(BaseCrawler):
                     info["genre"] = parts[0].strip() if parts else ""
 
         # Parse description
-        # hdzu puts synopsis in a p tag inside panel-body div, usually the longest paragraph
+        # Strategy 1: look for explicit intro markers in panel-body
         panel_body = soup.find("div", class_="panel-body")
         if panel_body:
+            for p in panel_body.find_all("p"):
+                text = p.get_text(strip=True)
+                for marker in ["剧情简介：", "剧情简介", "简介：", "影片简介："]:
+                    if marker in text:
+                        desc = text.split(marker, 1)[-1].strip()
+                        info["description"] = desc[:500]
+                        break
+                if info["description"]:
+                    break
+
+        # Strategy 2: longest paragraph in panel-body
+        if not info["description"] and panel_body:
             longest_text = ""
             for p in panel_body.find_all("p"):
                 text = p.get_text(strip=True)

@@ -28,7 +28,7 @@ class Deduplicator:
                 )
             """)
             # Migrate: add missing columns
-            text_cols = {"description": "TEXT", "cover_url": "TEXT"}
+            text_cols = {"description": "TEXT", "cover_url": "TEXT", "cover_path": "TEXT"}
             int_cols = {"is_downloaded": "INTEGER DEFAULT 0", "is_edited": "INTEGER DEFAULT 0"}
             for col, dtype in {**text_cols, **int_cols}.items():
                 try:
@@ -78,12 +78,12 @@ class Deduplicator:
     def _insert(self, movie: Dict):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                """INSERT INTO movies (name, year, genre, link, size, size_bytes, source, link_type, description, cover_url, is_downloaded, is_edited)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO movies (name, year, genre, link, size, size_bytes, source, link_type, description, cover_url, cover_path, is_downloaded, is_edited)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (movie["name"], movie.get("year", ""), movie.get("genre", ""),
                  movie["link"], movie.get("size", ""), movie.get("size_bytes", 0),
                  movie["source"], movie["link_type"], movie.get("description", ""),
-                 movie.get("cover_url", ""),
+                 movie.get("cover_url", ""), movie.get("cover_path", ""),
                  movie.get("is_downloaded", 0),
                  movie.get("is_edited", 0))
             )
@@ -92,11 +92,11 @@ class Deduplicator:
     def _update(self, movie: Dict):
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                """UPDATE movies SET link=?, size=?, size_bytes=?, source=?, link_type=?, description=?, cover_url=?, is_downloaded=?, is_edited=?
+                """UPDATE movies SET link=?, size=?, size_bytes=?, source=?, link_type=?, description=?, cover_url=?, cover_path=?, is_downloaded=?, is_edited=?
                    WHERE name=? AND year=?""",
                 (movie["link"], movie.get("size", ""), movie.get("size_bytes", 0),
                  movie["source"], movie["link_type"], movie.get("description", ""),
-                 movie.get("cover_url", ""),
+                 movie.get("cover_url", ""), movie.get("cover_path", ""),
                  movie.get("is_downloaded", 0),
                  movie.get("is_edited", 0),
                  movie["name"], movie.get("year", ""))
@@ -162,6 +162,14 @@ class Deduplicator:
             )
             conn.commit()
             return new_val
+
+    def _update_cover_path(self, name: str, year: str, cover_path: str):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE movies SET cover_path=? WHERE name=? AND year=?",
+                (cover_path, name, year)
+            )
+            conn.commit()
 
     def get_all(self) -> List[Dict]:
         with sqlite3.connect(self.db_path) as conn:
